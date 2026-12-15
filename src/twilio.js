@@ -20,6 +20,25 @@ export function buildTwiml({ websocketUrl, greeting, businessName, voiceLanguage
 </Response>`;
 }
 
+// Trial-compatible fallback: ConversationRelay is blocked on Twilio trial
+// accounts, but <Say> and <Gather> (speech + DTMF) are supported.
+export function buildGatherTwiml({ actionUrl, prompt, done = false, voiceLanguage = 'en-GB' }) {
+  const say = `<Say voice="Polly.Emma-Neural" language="${escapeXml(voiceLanguage)}">${escapeXml(prompt)}</Say>`;
+  if (done) {
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  ${say}
+  <Hangup />
+</Response>`;
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather input="speech dtmf" action="${escapeXml(actionUrl)}" method="POST" language="${escapeXml(voiceLanguage)}" speechTimeout="auto" timeout="8" actionOnEmptyResult="true">
+    ${say}
+  </Gather>
+</Response>`;
+}
+
 export function twilioSignature(authToken, url, params = {}) {
   const sortedKeys = Object.keys(params).sort();
   const data = url + sortedKeys.map((key) => `${key}${params[key]}`).join('');

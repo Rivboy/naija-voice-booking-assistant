@@ -4,7 +4,7 @@ import { loadConfig } from './config.js';
 import { JsonAppointmentStore, ownerSummary } from './store.js';
 import { createLlmExtractor } from './llm.js';
 import { BookingAgent, welcomeGreeting } from './booking-agent.js';
-import { buildTwiml, publicUrl, validateTwilioSignature, websocketUrl } from './twilio.js';
+import { buildGatherTwiml, buildTwiml, publicUrl, validateTwilioSignature, websocketUrl } from './twilio.js';
 
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
@@ -45,6 +45,7 @@ export function createApp(config = loadConfig(), deps = {}) {
   const store = deps.store || new JsonAppointmentStore(config.dataFile);
   const llmExtractor = deps.llmExtractor || createLlmExtractor(config.llm);
   const demoAgents = new Map();
+  const gatherAgents = new Map(); // CallSid -> { agent, lastSeen }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -78,6 +79,57 @@ export function createApp(config = loadConfig(), deps = {}) {
           voiceLanguage: config.voiceLanguage,
           ttsProvider: config.ttsProvider,
           ttsVoice: config.ttsVoice,
+        });
+        res.writeHead(200, { 'content-type': 'text/xml; charset=utf-8' });
+        return res.end(twiml);
+      }
+
+      // Trial-compatible voice flow using <Gather>/<Say> instead of
+      // ConversationRelay, which Twilio blocks on trial accounts.
+      if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/voice-gather') {
+        const body = req.method === 'POST' ? await readBody(req) : '';
+        const params = parseParams(req, body);
+        const signatureUrl = publicUrl(req, config, `${url.pathname}${url.search}`);
+        const valid = validateTwilioSignature(
+          config.twilioAuthToken,
+          req.headers['x-twilio-signature'],
+          signatureUrl,
+          params,
+        );
+        if (!valid) return sendJson(res, 403, { error: 'Invalid Twilio signature' });
+
+        const callKey = params.CallSid || params.From || 'trial-call';
+        const now = Date.now();
+        for (const [key, entry] of gatherAgents) {
+          if (now - entry.lastSeen > 30 * 60 * 1000) gatherAgents.delete(key);
+        }
+        let entry = gatherAgents.get(callKey);
+        const utterance = String(params.SpeechResult || params.Digits || '').trim();
+        let prompt;
+        let done = false;
+        if (!entry) {
+          const agent = new BookingAgent({ config, store, llmExtractor });
+          agent.setCall({ callSid: params.CallSid || '', from: params.From || '', to: params.To || '' });
+          entry = { agent, lastSeen: now };
+          gatherAgents.set(callKey, entry);
+          prompt = welcomeGreeting(config.businessName);
+          if (utterance) {
+            const result = await agent.handleUtterance(utterance);
+            prompt = result.reply;
+            done = Boolean(result.done);
+          }
+        } else {
+          entry.lastSeen = now;
+          const result = await entry.agent.handleUtterance(utterance);
+          prompt = result.reply;
+          done = Boolean(result.done);
+        }
+        if (done) gatherAgents.delete(callKey);
+        const twiml = buildGatherTwiml({
+          actionUrl: publicUrl(req, config, '/voice-gather'),
+          prompt,
+          done,
+          voiceLanguage: config.voiceLanguage,
         });
         res.writeHead(200, { 'content-type': 'text/xml; charset=utf-8' });
         return res.end(twiml);
